@@ -6,14 +6,19 @@
         "http://www.cnn.com",
         "http://www.ebay.com",
         "https://en.wikipedia.org/wiki/Main_Page",
-        "https://austin.craigslist.org/"
+        "https://austin.craigslist.org/",
+        "https://www.bbc.com",
+        "https://www.nasa.gov",
+        "https://www.weather.gov",
+        "https://www.usa.gov",
+        "https://www.nih.gov"
     ],
     "MIN_DEPTH": 3,
     "MAX_DEPTH": 10,
     "MIN_WAIT": 5,
     "MAX_WAIT": 10,
     "BLACKLIST": [
-        "https://t.co",
+        "//t.co/",
         "t.umblr.com",
         "messenger.com",
         "itunes.apple.com",
@@ -34,7 +39,15 @@
         ".svg",
         ".gif",
         "zendesk",
-        "clickserve"
+        "clickserve",
+        "logout",
+        "signin",
+        "unsubscribe",
+        "sharer",
+        "intent/post",
+        "/share?",
+        "/cart",
+        "checkout"
     ],
     "USER_AGENT": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0"
 }
