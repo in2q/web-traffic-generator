@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 
 #
 # written by @eric_capuano
@@ -9,187 +9,207 @@
 
 # 20170714 shyft ADDED python 2.7 and 3.x compatibility and generic config
 # 20200225 rarawls ADDED recursive, depth-first browsing, color stdout
-from __future__ import print_function
-import requests
-import re
-import time
+import argparse
+import gzip
+import json
+import os
 import random
-try:
-    import config
-except ImportError:
-    
-    class ConfigClass:  # minimal config incase you don't have the config.py
-        MAX_DEPTH = 10  # dive no deeper than this for each root URL
-        MIN_DEPTH = 3   # dive at least this deep into each root URL
-        MAX_WAIT = 10   # maximum amount of time to wait between HTTP requests
-        MIN_WAIT = 5    # minimum amount of time allowed between HTTP requests
-        DEBUG = False    # set to True to enable useful console output
-
-        # use this single item list to test how a site responds to this crawler
-        # be sure to comment out the list below it.
-        #ROOT_URLS = ["https://digg.com/"]
-        ROOT_URLS = [
-            "https://www.reddit.com"
-        ]
-
-        # items can be a URL "https://t.co" or simple string to check for "amazon"
-        blacklist = [
-            'facebook.com',
-            'pinterest.com'
-        ]
-
-        # must use a valid user agent or sites will hate you
-        USER_AGENT = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_12_3) ' \
-            'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/56.0.2924.87 Safari/537.36'
-    config = ConfigClass
+import sys
+import time
+from html.parser import HTMLParser
+from http.cookiejar import CookieJar
+from urllib.error import HTTPError
+from urllib.parse import quote, urldefrag, urljoin
+from urllib.request import HTTPCookieProcessor, Request, build_opener
+# Settings live in config.json, next to this script
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                           'config.json')
+config = {}
 
 
-class Colors:
-    RED = '\033[91m'
-    YELLOW = '\033[93m'
-    PURPLE = '\033[95m'
-    NONE = '\033[0m'
+def load_config():
+    """ Read config.json, or exit with a message saying what is wrong """
+    try:
+        with open(CONFIG_FILE, encoding='utf-8') as file:
+            settings = json.load(file)
+        for name in ('DEPTH', 'WAIT'):
+            if settings['MIN_' + name] > settings['MAX_' + name]:
+                raise ValueError('MIN_{0} is larger than MAX_{0}'.format(name))
+        if settings['MIN_DEPTH'] < 0 or settings['MIN_WAIT'] < 1:
+            raise ValueError('MIN_DEPTH must be 0 or more, MIN_WAIT 1 or more')
+        if not settings['ROOT_URLS']:
+            raise ValueError('ROOT_URLS is empty')
+        for name in ('BLACKLIST', 'USER_AGENT'):
+            settings[name]  # fail now if a setting is missing
+    except KeyError as error:
+        sys.exit('{}: missing setting {}'.format(CONFIG_FILE, error))
+    except (OSError, ValueError, TypeError) as error:
+        sys.exit('{}: {}'.format(CONFIG_FILE, error))
+    config.update(settings)
 
 
-def debug_print(message, color=Colors.NONE):
-    """ A method which prints if DEBUG is set """
-    if config.DEBUG:
-        print(color + message + Colors.NONE)
+def readable_size(size):
+    """ 77600 -> '77.6 KB' """
+    if size < 1000:
+        return '{} B'.format(size)
+    for unit in ('KB', 'MB', 'GB'):
+        size /= 1000
+        if size < 1000:
+            return '{:.1f} {}'.format(size, unit)
+    return '{:.1f} TB'.format(size / 1000)
 
 
-def hr_bytes(bytes_, suffix='B', si=False):
-    """ A method providing a more legible byte format """
+# Totals for the summary shown on exit
+pages = 0
+failed = 0
+total_bytes = 0
 
-    bits = 1024.0 if si else 1000.0
+# Set by --quiet
+quiet = False
 
-    for unit in ['', 'K', 'M', 'G', 'T', 'P', 'E', 'Z']:
-        if abs(bytes_) < bits:
-            return "{:.1f}{}{}".format(bytes_, unit, suffix)
-        bytes_ /= bits
-    return "{:.1f}{}{}".format(bytes_, 'Y', suffix)
+
+def count(number, word):
+    """ count(1, 'page') -> '1 page', count(2, 'page') -> '2 pages' """
+    return '{} {}{}'.format(number, word, '' if number == 1 else 's')
+
+
+def say(message):
+    """ Print progress, unless --quiet was given """
+    if not quiet:
+        print(message, flush=True)
+
+
+# Added to the normal wait while a server says we are too fast (HTTP 429)
+extra_wait = 0
+
+
+# Pages that failed or had no links; they are not followed again
+dead_ends = set()
+
+
+def fetch(url):
+    """ Download a page. Returns (status, final URL, body as bytes) """
+    # Encode spaces and non-English characters, leaving the rest as it is
+    address = quote(url, safe="!#$%&'()*+,/:;=?@[]~")
+    request = Request(address, headers={'User-Agent': config['USER_AGENT'],
+                                        'Accept-Encoding': 'gzip'})
+    # Some sites loop on redirects unless cookies are kept
+    opener = build_opener(HTTPCookieProcessor(CookieJar()))
+    try:
+        response = opener.open(request, timeout=5)
+    except HTTPError as error:  # the server answered with 4xx or 5xx
+        response = error
+
+    with response:
+        body = response.read()
+        if response.headers.get('Content-Encoding') == 'gzip':
+            body = gzip.decompress(body)
+        return response.getcode(), response.geturl(), body
 
 
 def do_request(url):
-    """ A method which loads a page """
+    """ Load a page. Returns (result text, page), page being None on failure """
+    global pages, failed, total_bytes, extra_wait
 
-    global data_meter
-    global good_requests
-    global bad_requests
+    pages += 1
+    try:
+        status, final_url, body = fetch(url)
+    except Exception as error:  # DNS, refused, timeout, bad address...
+        failed += 1
+        return 'ERR  {}'.format(getattr(error, 'reason', error)), None
 
-    debug_print("  Requesting page...".format(url))
+    total_bytes += len(body)
+    result = '{}  {}'.format(status, readable_size(len(body)))
 
-    headers = {'user-agent': config.USER_AGENT}
+    if status == 200:
+        extra_wait = 0
+        return result, (final_url, body.decode('utf-8', errors='replace'))
+
+    failed += 1
+    if status == 429:  # too many requests
+        extra_wait += 10
+        result += '  (too fast, slowing down)'
+    return result, None
+
+
+class LinkParser(HTMLParser):
+    """ Collects the href of every <a> tag """
+
+    def __init__(self):
+        super().__init__()
+        self.hrefs = []
+
+    def handle_starttag(self, tag, attrs):
+        href = dict(attrs).get('href')
+        if tag == 'a' and href:
+            self.hrefs.append(href)
+
+
+def get_links(base_url, html):
+    """ Return the web links on a page that we are allowed to follow """
+    parser = LinkParser()
+    parser.feed(html)
+
+    links = []
+    for href in parser.hrefs:
+        try:
+            link = urldefrag(urljoin(base_url, href.strip())).url
+        except ValueError:  # malformed address
+            continue
+        if (link.startswith(('http://', 'https://'))
+                and link not in dead_ends
+                and not any(b in link for b in config['BLACKLIST'])):
+            links.append(link)
+    return links
+
+
+def browse(url, depth):
+    """ Load a page, then follow up to `depth` random links from it """
+    for remaining in range(depth, -1, -1):
+        result, page = do_request(url)
+
+        wait = random.randint(config['MIN_WAIT'], config['MAX_WAIT'])
+        wait += extra_wait
+        say('[{}] {}  {}  next in {}s'.format(pages, result, url, wait))
+        time.sleep(wait)
+
+        links = get_links(*page) if page and remaining else []
+        if not links:
+            if remaining:  # stopped early: a dead end
+                dead_ends.add(url)
+            return
+
+        url = random.choice(links)
+
+
+def main():
+    global quiet
+
+    parser = argparse.ArgumentParser(
+        description='Browse websites at random to generate web traffic. '
+                    'Settings are in config.json.')
+    parser.add_argument('-q', '--quiet', action='store_true',
+                        help='do not print a line for each page')
+    parser.add_argument('urls', nargs='*', metavar='URL',
+                        help='sites to visit instead of those in config.json')
+    args = parser.parse_args()
+    quiet = args.quiet
+
+    load_config()
+    sites = [url if '://' in url else 'https://' + url
+             for url in args.urls] or config['ROOT_URLS']
+    print('Visiting {}. Press Ctrl+C to stop.'.format(count(len(sites), 'site')),
+          flush=True)
 
     try:
-        r = requests.get(url, headers=headers, timeout=5)
-    except:
-        # Prevent 100% CPU loop in a net down situation
-        time.sleep(30)
-        return False
-
-    page_size = len(r.content)
-    data_meter += page_size
-
-    debug_print("  Page size: {}".format(hr_bytes(page_size)))
-    debug_print("  Data meter: {}".format(hr_bytes(data_meter)))
-
-    status = r.status_code
-
-    if (status != 200):
-        bad_requests += 1
-        debug_print("  Response status: {}".format(r.status_code), Colors.RED)
-        if (status == 429):
-            debug_print(
-                "  We're making requests too frequently... sleeping longer...")
-            config.MIN_WAIT += 10
-            config.MAX_WAIT += 10
-    else:
-        good_requests += 1
-
-    debug_print("  Good requests: {}".format(good_requests))
-    debug_print("  Bad reqeusts: {}".format(bad_requests))
-
-    return r
-
-
-def get_links(page):
-    """ A method which returns all links from page, less blacklisted links """
-
-    pattern = r"(?:href\=\")(https?:\/\/[^\"]+)(?:\")"
-    links = re.findall(pattern, str(page.content))
-    valid_links = [link for link in links if not any(
-        b in link for b in config.blacklist)]
-    return valid_links
-
-
-def recursive_browse(url, depth):
-    """ A method which recursively browses URLs, using given depth """
-    # Base: load current page and return
-    # Recursively: load page, pick random link and browse with decremented depth
-
-    debug_print("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-    debug_print(
-        "Recursively browsing [{}] ~~~ [depth = {}]".format(url, depth))
-
-    if not depth:  # base case: depth of zero, load page
-
-        do_request(url)
-        return
-
-    else:  # recursive case: load page, browse random link, decrement depth
-
-        page = do_request(url)  # load current page
-
-        # give up if error loading page
-        if not page:
-            debug_print(
-                "  Stopping and blacklisting: page error".format(url), Colors.YELLOW)
-            config.blacklist.append(url)
-            return
-
-        # scrape page for links not in blacklist
-        debug_print("  Scraping page for links".format(url))
-        valid_links = get_links(page)
-        debug_print("  Found {} valid links".format(len(valid_links)))
-
-        # give up if no links to browse
-        if not valid_links:
-            debug_print("  Stopping and blacklisting: no links".format(
-                url), Colors.YELLOW)
-            config.blacklist.append(url)
-            return
-
-        # sleep and then recursively browse
-        sleep_time = random.randrange(config.MIN_WAIT, config.MAX_WAIT)
-        debug_print("  Pausing for {} seconds...".format(sleep_time))
-        time.sleep(sleep_time)
-
-        recursive_browse(random.choice(valid_links), depth - 1)
+        while True:
+            depth = random.randint(config['MIN_DEPTH'], config['MAX_DEPTH'])
+            browse(random.choice(sites), depth)
+            say('')
+    except KeyboardInterrupt:
+        print('\nStopped: {} ({} failed), {}'.format(
+            count(pages, 'page'), failed, readable_size(total_bytes)))
 
 
 if __name__ == "__main__":
-
-    # Initialize global variables
-    data_meter = 0
-    good_requests = 0
-    bad_requests = 0
-
-    print("~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~")
-    print("Traffic generator started")
-    print("https://github.com/ecapuano/web-traffic-generator")
-    print("Diving between 3 and {} links deep into {} root URLs,".format(
-        config.MAX_DEPTH, len(config.ROOT_URLS)))
-    print("Waiting between {} and {} seconds between requests. ".format(
-        config.MIN_WAIT, config.MAX_WAIT))
-    print("This script will run indefinitely. Ctrl+C to stop.")
-
-    while True:
-
-        debug_print("Randomly selecting one of {} Root URLs".format(
-            len(config.ROOT_URLS)), Colors.PURPLE)
-
-        random_url = random.choice(config.ROOT_URLS)
-        depth = random.choice(range(config.MIN_DEPTH, config.MAX_DEPTH))
-
-        recursive_browse(random_url, depth)
-
+    main()
